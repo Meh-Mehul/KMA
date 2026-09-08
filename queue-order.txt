@@ -1,0 +1,9 @@
+# This is the main queue-order file, all the commands with # are ignored
+# Single topic in the single line
+
+
+
+
+Link: https://jax-ml.github.io/scaling-book/tpus/   \nCover the first few chapters from this in order
+Link: https://codeforces.com/blog/entry/103785    \nTeach this article in a proper method with easy examples
+Link: https://usaco.guide/adv/wavelet?lang=cpp  \nIntroduce wavelet trees in simple way
