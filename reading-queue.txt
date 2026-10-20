@@ -1,0 +1,19 @@
+# KMA Reading Queue - Plain topics (no URL needed)
+# The pipeline will find the best resources automatically
+# Format: just write the topic, one per line
+
+eBPF: The Linux Kernel Superpower
+XDP and DPDK: Kernel Bypass Networking
+The Modern Linux Filesystem: btrfs, io_uring, and VFS internals
+Wavelet Trees: A Swiss Army Knife Data Structure
+Treaps: Randomized BSTs with Heap Properties
+GPU Programming: CUDA Memory Hierarchy and Warp Execution
+Lock-Free Data Structures and Memory Ordering
+Skip Lists: Probabilistic Balancing in Practice
+The Raft Consensus Algorithm: Leader Election and Log Replication
+Bloom Filters and Counting Bloom Filters
+LSM Trees: The Write-Optimized Storage Engine Behind RocksDB
+SIMD Intrinsics: Vectorizing Tight Loops with AVX2
+Persistent Data Structures and Path Copying
+Succinct Data Structures: Rank/Select and Compressed Bit Arrays
+Van Emde Boas Trees: Integer Priority Queues in O(log log U)

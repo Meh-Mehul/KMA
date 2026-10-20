@@ -9,10 +9,13 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
@@ -38,10 +41,13 @@ type ArticleMetadata struct {
 // Server holds the configuration and markdown renderer
 type Server struct {
 	articlesDir string
+	baseDir     string // KMA base directory (parent of web-server/, articles/, cron-job/, etc.)
+	pythonBin   string // python executable path
 	mdRenderer  goldmark.Markdown
+	generating  int32 // atomic bool: 1 if generation is in progress
 }
 
-func NewServer(articlesDir string) *Server {
+func NewServer(articlesDir string, baseDir string, pythonBin string) *Server {
 	md := goldmark.New(
 		goldmark.WithExtensions(
 			extension.GFM,
@@ -60,6 +66,8 @@ func NewServer(articlesDir string) *Server {
 
 	return &Server{
 		articlesDir: articlesDir,
+		baseDir:     baseDir,
+		pythonBin:   pythonBin,
 		mdRenderer:  md,
 	}
 }
@@ -365,13 +373,144 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("OK"))
 }
 
+// handleGenerateStatus returns whether a generation pipeline is currently running
+func (s *Server) handleGenerateStatus(w http.ResponseWriter, r *http.Request) {
+	busy := atomic.LoadInt32(&s.generating) == 1
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]bool{"busy": busy})
+}
+
+// handleGenerate triggers the article generation pipeline asynchronously
+func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Only allow one generation at a time
+	if !atomic.CompareAndSwapInt32(&s.generating, 0, 1) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":  "busy",
+			"message": "A generation is already in progress. Please wait for it to finish.",
+		})
+		return
+	}
+
+	_ = r.ParseForm()
+	topic := strings.TrimSpace(r.FormValue("topic"))
+	url := strings.TrimSpace(r.FormValue("url"))
+	note := strings.TrimSpace(r.FormValue("note"))
+
+	if topic == "" && url == "" {
+		atomic.StoreInt32(&s.generating, 0)
+		http.Error(w, "topic or url is required", http.StatusBadRequest)
+		return
+	}
+
+	label := topic
+	if url != "" {
+		label = url
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "queued",
+		"message": fmt.Sprintf("Generation started for: %s — refresh in a few minutes.", label),
+	})
+
+	go func() {
+		defer atomic.StoreInt32(&s.generating, 0)
+
+		runnerScript := filepath.Join(s.baseDir, "cron-job", "weekly_runner.py")
+
+		args := []string{runnerScript}
+		if url != "" {
+			args = append(args, "--url", url)
+			if note != "" {
+				args = append(args, "--note", note)
+			}
+		} else {
+			args = append(args, "--topic", topic)
+			if note != "" {
+				args = append(args, "--note", note)
+			}
+		}
+		args = append(args, "--out", s.articlesDir)
+
+		cmd := exec.Command(s.pythonBin, args...)
+		cmd.Dir = s.baseDir
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			log.Printf("[GENERATE] Pipeline failed: %v\nOutput:\n%s", err, string(output))
+		} else {
+			log.Printf("[GENERATE] Pipeline completed successfully.\nOutput:\n%s", string(output))
+		}
+	}()
+}
+
+// handleQueue appends a new topic or URL to the appropriate queue file
+func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	_ = r.ParseForm()
+	topic := strings.TrimSpace(r.FormValue("topic"))
+	url := strings.TrimSpace(r.FormValue("url"))
+
+	if topic == "" && url == "" {
+		http.Error(w, "topic or url is required", http.StatusBadRequest)
+		return
+	}
+
+	var queueFile string
+	var line string
+
+	if url != "" {
+		// URL provided: use queue-order.txt
+		queueFile = filepath.Join(s.baseDir, "queue-order.txt")
+		if topic != "" {
+			line = fmt.Sprintf("Link: %s\t%s", url, topic)
+		} else {
+			line = fmt.Sprintf("Link: %s", url)
+		}
+	} else {
+		// Plain topic: use reading-queue.txt
+		queueFile = filepath.Join(s.baseDir, "reading-queue.txt")
+		line = topic
+	}
+
+	f, err := os.OpenFile(queueFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to open queue file: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+
+	if _, err := fmt.Fprintf(f, "\n%s\n", line); err != nil {
+		http.Error(w, fmt.Sprintf("Failed to write to queue: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "added",
+		"message": fmt.Sprintf("Added to queue: %s", line),
+		"file":    filepath.Base(queueFile),
+	})
+}
+
 // HTML Templates with modern styling, dark/light theme, progress bar, responsive layout
 const indexHTMLTemplate = `<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>KMA | Technical Articles & Deep Dives</title>
+    <title>KMA | Technical Articles &amp; Deep Dives</title>
     <style>
         :root {
             --bg-color: #f8fafc;
@@ -518,6 +657,76 @@ const indexHTMLTemplate = `<!DOCTYPE html>
             padding: 60px 20px;
             color: var(--text-muted);
         }
+        /* Generate Article Section */
+        .generate-section {
+            margin-top: 48px;
+            padding-top: 32px;
+            border-top: 1px solid var(--border-color);
+        }
+        .gen-title {
+            font-size: 20px;
+            font-weight: 700;
+            margin-bottom: 6px;
+        }
+        .gen-subtitle {
+            color: var(--text-muted);
+            font-size: 14px;
+            margin-bottom: 20px;
+        }
+        .gen-form {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            max-width: 640px;
+        }
+        .gen-input {
+            width: 100%;
+            padding: 11px 14px;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            background: var(--surface-color);
+            color: var(--text-main);
+            font-size: 15px;
+            outline: none;
+        }
+        .gen-input:focus { border-color: var(--primary); }
+        .gen-textarea {
+            width: 100%;
+            padding: 10px 14px;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            background: var(--surface-color);
+            color: var(--text-main);
+            font-size: 14px;
+            resize: vertical;
+            outline: none;
+            font-family: inherit;
+        }
+        .gen-textarea:focus { border-color: var(--primary); }
+        .gen-buttons { display: flex; gap: 10px; flex-wrap: wrap; }
+        .gen-btn {
+            padding: 10px 20px;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            border: none;
+            transition: opacity 0.15s;
+        }
+        .gen-btn:hover { opacity: 0.85; }
+        .gen-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .gen-btn-primary { background: var(--primary); color: #fff; }
+        .gen-btn-secondary { background: var(--surface-color); color: var(--text-main); border: 1px solid var(--border-color); }
+        .gen-toast {
+            margin-top: 12px;
+            padding: 12px 16px;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 500;
+        }
+        .gen-toast.success { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
+        .gen-toast.error { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+        .gen-toast.info { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; }
     </style>
 </head>
 <body>
@@ -546,9 +755,23 @@ const indexHTMLTemplate = `<!DOCTYPE html>
             {{else}}
             <div class="empty-state">
                 <h3>No articles published yet</h3>
-                <p>Run the cron job or synthesizer to publish your first 10-minute read.</p>
+                <p>Use the form below or run the cron job to publish your first 10-minute read.</p>
             </div>
             {{end}}
+        </div>
+
+        <div class="generate-section">
+            <h2 class="gen-title">✨ Generate New Article</h2>
+            <p class="gen-subtitle">Enter a topic or paste a URL to synthesize a new 10-minute deep dive.</p>
+            <div class="gen-form">
+                <input type="text" id="genTopic" class="gen-input" placeholder="e.g. eBPF, Wavelet Trees, or paste a URL...">
+                <textarea id="genNote" class="gen-textarea" placeholder="Optional: teaching style or focus area (e.g. 'focus on implementation details, include code examples')..." rows="2"></textarea>
+                <div class="gen-buttons">
+                    <button class="gen-btn gen-btn-primary" onclick="triggerGenerate()">⚡ Generate Article</button>
+                    <button class="gen-btn gen-btn-secondary" onclick="addToQueue()">📋 Add to Queue</button>
+                </div>
+            </div>
+            <div id="genToast" class="gen-toast" style="display:none;"></div>
         </div>
     </div>
 
@@ -577,6 +800,72 @@ const indexHTMLTemplate = `<!DOCTYPE html>
                     card.style.display = 'none';
                 }
             });
+        }
+
+        async function triggerGenerate() {
+            const topic = document.getElementById('genTopic').value.trim();
+            const note = document.getElementById('genNote').value.trim();
+            if (!topic) { showToast('Please enter a topic or URL.', 'error'); return; }
+
+            // Check status first
+            try {
+                const statusRes = await fetch('/api/generate-status');
+                const status = await statusRes.json();
+                if (status.busy) {
+                    showToast('⏳ Generation already in progress. Please wait...', 'info');
+                    return;
+                }
+            } catch(e) {}
+
+            const body = new FormData();
+            if (topic.startsWith('http://') || topic.startsWith('https://')) {
+                body.append('url', topic);
+            } else {
+                body.append('topic', topic);
+            }
+            if (note) body.append('note', note);
+
+            try {
+                const res = await fetch('/generate', { method: 'POST', body });
+                const data = await res.json();
+                if (res.status === 202) {
+                    showToast('⚡ ' + data.message, 'success');
+                } else if (res.status === 409) {
+                    showToast('⏳ ' + data.message, 'info');
+                } else {
+                    showToast('Error: ' + (data.message || 'Unknown error'), 'error');
+                }
+            } catch(e) {
+                showToast('Network error: ' + e.message, 'error');
+            }
+        }
+
+        async function addToQueue() {
+            const topic = document.getElementById('genTopic').value.trim();
+            if (!topic) { showToast('Please enter a topic or URL.', 'error'); return; }
+
+            const body = new FormData();
+            if (topic.startsWith('http://') || topic.startsWith('https://')) {
+                body.append('url', topic);
+            } else {
+                body.append('topic', topic);
+            }
+
+            try {
+                const res = await fetch('/queue', { method: 'POST', body });
+                const data = await res.json();
+                showToast('📋 ' + data.message, 'success');
+            } catch(e) {
+                showToast('Network error: ' + e.message, 'error');
+            }
+        }
+
+        function showToast(message, type) {
+            const toast = document.getElementById('genToast');
+            toast.textContent = message;
+            toast.className = 'gen-toast ' + type;
+            toast.style.display = 'block';
+            setTimeout(() => { toast.style.display = 'none'; }, 7000);
         }
     </script>
 </body>
@@ -857,6 +1146,77 @@ const articleHTMLTemplate = `<!DOCTYPE html>
             transition: color 0.15s;
         }
         .sidebar a:hover { color: var(--primary); }
+        /* End-of-article Recommendation / Mini Form */
+        .generate-section {
+            margin-top: 48px;
+            padding: 28px 24px;
+            background: var(--surface-color);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+        }
+        .gen-title {
+            font-size: 20px;
+            font-weight: 700;
+            margin-bottom: 6px;
+        }
+        .gen-subtitle {
+            color: var(--text-muted);
+            font-size: 14px;
+            margin-bottom: 18px;
+        }
+        .gen-form {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+        .gen-input {
+            width: 100%;
+            padding: 11px 14px;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            background: var(--bg-color);
+            color: var(--text-main);
+            font-size: 15px;
+            outline: none;
+        }
+        .gen-input:focus { border-color: var(--primary); }
+        .gen-textarea {
+            width: 100%;
+            padding: 10px 14px;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            background: var(--bg-color);
+            color: var(--text-main);
+            font-size: 14px;
+            resize: vertical;
+            outline: none;
+            font-family: inherit;
+        }
+        .gen-textarea:focus { border-color: var(--primary); }
+        .gen-buttons { display: flex; gap: 10px; flex-wrap: wrap; }
+        .gen-btn {
+            padding: 10px 20px;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            border: none;
+            transition: opacity 0.15s;
+        }
+        .gen-btn:hover { opacity: 0.85; }
+        .gen-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .gen-btn-primary { background: var(--primary); color: #fff; }
+        .gen-btn-secondary { background: var(--surface-color); color: var(--text-main); border: 1px solid var(--border-color); }
+        .gen-toast {
+            margin-top: 12px;
+            padding: 12px 16px;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 500;
+        }
+        .gen-toast.success { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
+        .gen-toast.error { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+        .gen-toast.info { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; }
     </style>
 </head>
 <body>
@@ -887,6 +1247,21 @@ const articleHTMLTemplate = `<!DOCTYPE html>
             <article class="markdown-body">
                 {{.Body}}
             </article>
+
+            <!-- Mini Form at the end of the blog -->
+            <div class="generate-section">
+                <h3 class="gen-title">🎯 What should KMA explore next?</h3>
+                <p class="gen-subtitle">Enter a technical topic or link below to generate your next deep dive or add it to the reading queue.</p>
+                <div class="gen-form">
+                    <input type="text" id="genTopic" class="gen-input" placeholder="e.g. eBPF, XDP, Treaps, GPU Programming, or paste a URL...">
+                    <textarea id="genNote" class="gen-textarea" placeholder="Optional: instructions, teaching focus, or areas to emphasize..." rows="2"></textarea>
+                    <div class="gen-buttons">
+                        <button class="gen-btn gen-btn-primary" onclick="triggerGenerate()">⚡ Generate Next Deep Dive</button>
+                        <button class="gen-btn gen-btn-secondary" onclick="addToQueue()">📋 Add to Reading Queue</button>
+                    </div>
+                </div>
+                <div id="genToast" class="gen-toast" style="display:none;"></div>
+            </div>
         </main>
 
         {{if .TOC}}
@@ -924,6 +1299,72 @@ const articleHTMLTemplate = `<!DOCTYPE html>
             const saved = localStorage.getItem('kma-theme');
             if (saved) document.documentElement.setAttribute('data-theme', saved);
         })();
+
+        // Mini form actions
+        async function triggerGenerate() {
+            const topic = document.getElementById('genTopic').value.trim();
+            const note = document.getElementById('genNote').value.trim();
+            if (!topic) { showToast('Please enter a topic or URL.', 'error'); return; }
+
+            try {
+                const statusRes = await fetch('/api/generate-status');
+                const status = await statusRes.json();
+                if (status.busy) {
+                    showToast('⏳ Generation already in progress. Please wait...', 'info');
+                    return;
+                }
+            } catch(e) {}
+
+            const body = new FormData();
+            if (topic.startsWith('http://') || topic.startsWith('https://')) {
+                body.append('url', topic);
+            } else {
+                body.append('topic', topic);
+            }
+            if (note) body.append('note', note);
+
+            try {
+                const res = await fetch('/generate', { method: 'POST', body });
+                const data = await res.json();
+                if (res.status === 202) {
+                    showToast('⚡ ' + data.message, 'success');
+                } else if (res.status === 409) {
+                    showToast('⏳ ' + data.message, 'info');
+                } else {
+                    showToast('Error: ' + (data.message || 'Unknown error'), 'error');
+                }
+            } catch(e) {
+                showToast('Network error: ' + e.message, 'error');
+            }
+        }
+
+        async function addToQueue() {
+            const topic = document.getElementById('genTopic').value.trim();
+            if (!topic) { showToast('Please enter a topic or URL.', 'error'); return; }
+
+            const body = new FormData();
+            if (topic.startsWith('http://') || topic.startsWith('https://')) {
+                body.append('url', topic);
+            } else {
+                body.append('topic', topic);
+            }
+
+            try {
+                const res = await fetch('/queue', { method: 'POST', body });
+                const data = await res.json();
+                showToast('📋 ' + data.message, 'success');
+            } catch(e) {
+                showToast('Network error: ' + e.message, 'error');
+            }
+        }
+
+        function showToast(message, type) {
+            const toast = document.getElementById('genToast');
+            toast.textContent = message;
+            toast.className = 'gen-toast ' + type;
+            toast.style.display = 'block';
+            setTimeout(() => { toast.style.display = 'none'; }, 7000);
+        }
     </script>
 </body>
 </html>`
@@ -931,12 +1372,47 @@ const articleHTMLTemplate = `<!DOCTYPE html>
 func main() {
 	port := flag.Int("port", 8080, "Port to serve web traffic on")
 	host := flag.String("host", "0.0.0.0", "Host interface to bind to")
-	articlesPath := flag.String("dir", "../articles", "Path to articles root directory")
+	articlesPath := flag.String("dir", "", "Path to articles root directory (default: KMA_BASE_DIR/articles)")
 	flag.Parse()
 
+	// KMA_BASE_DIR: root of the KMA repo containing articles/, cron-job/, etc.
+	baseDir := os.Getenv("KMA_BASE_DIR")
+	if baseDir == "" {
+		// Default: parent of the directory containing this binary
+		execPath, err := os.Executable()
+		if err == nil {
+			baseDir = filepath.Dir(filepath.Dir(execPath))
+		} else {
+			baseDir = ".."
+		}
+	}
+	baseDir, _ = filepath.Abs(baseDir)
+
+	// Articles directory
+	if *articlesPath == "" {
+		*articlesPath = filepath.Join(baseDir, "articles")
+	}
 	absArticlesPath, err := filepath.Abs(*articlesPath)
 	if err != nil {
 		log.Fatalf("Invalid articles directory: %v", err)
+	}
+
+	// Python binary
+	pythonBin := os.Getenv("PYTHON_BIN")
+	if pythonBin == "" {
+		if runtime.GOOS == "windows" {
+			pythonBin = "python"
+		} else {
+			pythonBin = "python3"
+		}
+	}
+
+	// Port override from KMA_PORT env var
+	if portEnv := os.Getenv("KMA_PORT"); portEnv != "" {
+		var envPort int
+		if n, _ := fmt.Sscanf(portEnv, "%d", &envPort); n == 1 && envPort > 0 {
+			*port = envPort
+		}
 	}
 
 	// Ensure articles directory exists
@@ -944,17 +1420,22 @@ func main() {
 		log.Fatalf("Failed to create articles directory: %v", err)
 	}
 
-	server := NewServer(absArticlesPath)
+	server := NewServer(absArticlesPath, baseDir, pythonBin)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", server.handleIndex)
 	mux.HandleFunc("/articles/", server.handleArticle)
 	mux.HandleFunc("/api/articles", server.handleAPIArticles)
+	mux.HandleFunc("/api/generate-status", server.handleGenerateStatus)
+	mux.HandleFunc("/generate", server.handleGenerate)
+	mux.HandleFunc("/queue", server.handleQueue)
 	mux.HandleFunc("/health", server.handleHealth)
 
 	addr := fmt.Sprintf("%s:%d", *host, *port)
 	fmt.Printf("[SERVER] KMA Markdown Web Server running\n")
+	fmt.Printf("[SERVER] Base directory: %s\n", baseDir)
 	fmt.Printf("[SERVER] Serving articles from: %s\n", absArticlesPath)
+	fmt.Printf("[SERVER] Python binary: %s\n", pythonBin)
 	fmt.Printf("[SERVER] Listening at http://%s/\n", addr)
 	fmt.Printf("[SERVER] Visit http://localhost:%d/ in your browser\n", *port)
 

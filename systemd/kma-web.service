@@ -1,0 +1,17 @@
+[Unit]
+Description=KMA Technical Articles Web Server
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/opt/kma/web-server
+ExecStart=/opt/kma/web-server/kma-server
+Restart=on-failure
+RestartSec=5s
+Environment=KMA_BASE_DIR=/opt/kma
+Environment=KMA_PORT=8080
+Environment=PYTHON_BIN=/opt/kma/venv/bin/python3
+
+[Install]
+WantedBy=multi-user.target

@@ -9,13 +9,21 @@ import sys
 import time
 
 try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+except ImportError:
+    pass
+
+try:
     from groq import Groq
 except ImportError:
     Groq = None
 
 
 # Detailed master instruction prompt template for Groq
-SYSTEM_PROMPT = """You are an elite technical educator, principal engineer, and master technical writer.
+SYSTEM_PROMPT = """CRITICAL DIRECTIVE: You are NOT an AI assistant writing a tutorial. You are a senior engineer/researcher who has spent years in the trenches with this technology. Write like a human expert, not like a language model. NEVER use phrases like "In this article, we will explore...", "In conclusion...", "It's worth noting that...", "As we can see...", "Let's dive into...", "In summary...", "To summarize...", or any other AI-flavored filler. Write with the confidence, specificity, and occasional frustration of someone who has actually debugged this at 2am.
+
+You are an elite technical educator, principal engineer, and master technical writer.
 Your job is to read raw research notes, scraped web content, and an image catalog, and transform them into an authoritative, deeply educational, and complete "10-minute long read" technical article formatted in clean GitHub-Flavored Markdown.
 
 Core Editorial Directives:
@@ -24,6 +32,11 @@ Core Editorial Directives:
    - Do NOT produce a superficial summary, short bulleted digest, or generic overview.
    - Teach the topic from first principles up to practical implementation nuances.
    - Explain *why* things are designed the way they are, not just *what* they are.
+   - Use first-person plural naturally where it fits: "We allocate...", "Let's trace through...", "The trick here is..."
+   - Include opinionated statements where warranted: "The decision to use X here was frankly brilliant because...", "Most tutorials get this wrong..."
+   - Reference real paper names, authors, and years when applicable (e.g., "as Lamport showed in his 1978 paper on Time, Clocks, and the Ordering of Events...")
+   - Use em-dashes and parentheticals naturally, the way a thoughtful writer would.
+   - Frame complex sections with "war stories" style context: what breaks in production, what surprised you, what the documentation doesn't tell you.
 
 2. USER TASK / PEDAGOGICAL DIRECTIVE:
    - If the user provides a specific task note or pedagogical instruction, it is your PRIMARY instruction.
@@ -39,15 +52,16 @@ Core Editorial Directives:
    - If an image is a generic logo, social icon, or non-informative badge, omit it. Feature all architectural diagrams, data flow charts, formulas, graphs, and conceptual schematics.
 
 4. ARTICLE ARCHITECTURE:
-   - # Comprehensive & Engaging Title
+   - # Comprehensive & Engaging Title (no "A Deep Dive Into..." or "Everything You Need to Know About...")
    - Metadata Block:
      > ⏱️ **Read Time**: ~10 min read | 🎯 **Target Level**: Practitioner / Intermediate to Advanced | 📅 **Topic Deep-Dive**
    - **Table of Contents**: Linked anchor list for easy navigation.
-   - **Section 1: The Intuition & Executive Motivation**:
-     - The real-world problem statement and historical/practical context.
-     - The core breakthrough or central paradigm in plain English.
+   - **Section 1: The Problem This Solves**:
+     - The real-world pain point, not a textbook definition. What broke? What was slow? What was impossible before?
+     - Historical context if relevant — who invented this and why were they frustrated enough to do so?
    - **Section 2: First Principles & Core Architecture**:
      - Deconstruction of the fundamental concepts, data structures, or theoretical foundations.
+     - Do NOT start with "In this section, we will..." — just start explaining.
    - **Section 3: Deep Technical Mechanics (The Meat)**:
      - Exhaustive step-by-step breakdown of how the system/algorithm/technology actually works.
      - Concrete diagrams (using local images or text diagrams) and clear mathematical / algorithmic reasoning.
@@ -64,7 +78,7 @@ Core Editorial Directives:
 
 5. FORMATTING & STYLE:
    - Use GitHub-Flavored Markdown: headers (##, ###), tables, bold text, code blocks, and quote callouts (> [!NOTE], > [!TIP], > [!IMPORTANT]).
-   - Maintain a confident, encouraging, and highly technical pedagogical tone throughout.
+   - Maintain a confident, direct, and highly technical tone throughout. No hedging, no filler.
 """
 
 
@@ -95,6 +109,7 @@ RESEARCH EXCERPTS & CONTENT
 FINAL INSTRUCTIONS
 =============================
 Write the full, complete, in-depth markdown article now.
+Do NOT start sections with generic phrases like "In this section..." or "Now let's look at...". Write like an engineer who has actually implemented this, not like a tutorial writer.
 Ensure you embed the appropriate images from the catalog using ![Alt text](filename).
 Target a rich, deep ~2,000 - 2,500 word read that thoroughly explains the material.
 Do NOT abbreviate, truncate, or leave sections as "exercise for reader". Teach it fully.
@@ -105,17 +120,18 @@ class ArticleSynthesizer:
     def __init__(
         self,
         api_key=None,
-        model="llama-3.1-8b-instant",
+        model=None,
         articles_root="../articles",
         max_input_tokens=18000,
-        max_output_tokens=4096
+        max_output_tokens=6144
     ):
         """
         Initializes the article synthesizer.
-        Default model: llama-3.1-8b-instant (Groq free tier with generous 30k TPM limit).
+        Default model: llama-3.3-70b-versatile (better writing quality).
+        Override with GROQ_MODEL env var or --model argument.
         """
         self.api_key = api_key or os.environ.get("GROQ_API_KEY")
-        self.model = model
+        self.model = model or os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
         self.articles_root = Path(articles_root)
         self.max_input_tokens = max_input_tokens
         self.max_output_tokens = max_output_tokens
@@ -361,7 +377,7 @@ class ArticleSynthesizer:
     def _call_groq_with_fallback(self, system_prompt, user_prompt):
         """
         Calls Groq chat completion. Handles rate limits with backoff
-        and falls back to llama-3.1-8b-instant if a 70b model hits token limits.
+        and falls back to llama-3.3-70b-versatile if primary model hits token limits.
         """
         if not self.client:
             raise RuntimeError(
@@ -369,9 +385,9 @@ class ArticleSynthesizer:
             )
 
         models_to_try = [self.model]
-        if self.model != "llama-3.1-8b-instant":
-            # Fallback to high-TPM free-tier model if default was different
-            models_to_try.append("llama-3.1-8b-instant")
+        if self.model != "llama-3.3-70b-versatile":
+            # Fallback to the default high-quality model if different was specified
+            models_to_try.append("llama-3.3-70b-versatile")
 
         for model_name in models_to_try:
             for attempt in range(3):
@@ -464,8 +480,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--model",
         type=str,
-        default="llama-3.1-8b-instant",
-        help="Groq model (default: llama-3.1-8b-instant for free-tier 30k TPM limit)"
+        default=None,
+        help="Groq model (default: llama-3.3-70b-versatile or GROQ_MODEL env var)"
     )
     parser.add_argument(
         "--note",

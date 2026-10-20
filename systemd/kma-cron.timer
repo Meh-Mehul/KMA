@@ -1,0 +1,11 @@
+[Unit]
+Description=KMA Weekly Article Generation Timer
+Requires=kma-cron.service
+
+[Timer]
+OnCalendar=Sun *-*-* 08:00:00
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

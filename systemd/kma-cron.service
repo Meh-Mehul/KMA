@@ -1,0 +1,12 @@
+[Unit]
+Description=KMA Weekly Article Generator (one-shot)
+After=network.target
+
+[Service]
+Type=oneshot
+User=www-data
+WorkingDirectory=/opt/kma
+ExecStart=/opt/kma/venv/bin/python3 /opt/kma/cron-job/weekly_runner.py --email
+EnvironmentFile=/opt/kma/.env
+StandardOutput=journal
+StandardError=journal
