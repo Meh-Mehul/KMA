@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# kmactl - control the KMA weekly blog recommender (mailer + web server + scheduler daemon).
+# Run ./kmactl help for usage. See docs.txt for details.
+set -uo pipefail
+
+KMA="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+cd "$KMA"
+PY="$KMA/venv/bin/python"
+[ -x "$PY" ] || PY="$(command -v python3)"
+STATE="$KMA/state"; LOGS="$KMA/logs"
+mkdir -p "$STATE" "$LOGS"
+WEB_PID="$STATE/web.pid"; DAEMON_PID="$STATE/daemon.pid"
+WEB_BIN="$KMA/web-server/kma-server"
+MAILER_PID="$STATE/mailer.pid"
+
+cfg() { "$PY" -c "from kma import config; print(config.env('$1', '$2'))" 2>/dev/null || echo "$2"; }
+
+# launch <pidfile> <logfile> <dir> <cmd...>: detach and record the REAL pid (the shell
+# writes its own pid, then execs the program, so the pid stays the same).
+launch() {
+  local pidf="$1" logf="$2" dir="$3"; shift 3
+  rm -f "$pidf"
+  (cd "$dir" && setsid nohup bash -c 'echo $$ > "$0"; exec "$@"' "$pidf" "$@" >>"$logf" 2>&1 < /dev/null &)
+  for _ in $(seq 1 20); do [ -s "$pidf" ] && break; sleep 0.1; done
+}
+
+alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+build_web() {
+  if [ ! -x "$WEB_BIN" ] || [ -n "$(find "$KMA/web-server" -name '*.go' -newer "$WEB_BIN" 2>/dev/null)" ]; then
+    echo "building web server..."
+    (cd "$KMA/web-server" && go build -o kma-server .) || { echo "go build failed"; return 1; }
+  fi
+}
+
+start_web() {
+  if alive "$WEB_PID"; then echo "web server already running (pid $(cat "$WEB_PID"))"; return; fi
+  build_web || return 1
+  launch "$WEB_PID" "$LOGS/web.log" "$KMA/web-server" "$WEB_BIN"
+  sleep 1
+  if alive "$WEB_PID"; then
+    echo "web server started (pid $(cat "$WEB_PID")) on $(cfg KMA_HOST 0.0.0.0):$(cfg KMA_PORT 8090)  public: $(cfg PUBLIC_BASE_URL '')"
+  else
+    echo "web server failed to start; see $LOGS/web.log"; tail -5 "$LOGS/web.log"
+  fi
+}
+
+start_daemon() {
+  if alive "$DAEMON_PID"; then echo "scheduler already running (pid $(cat "$DAEMON_PID"))"; return; fi
+  launch "$DAEMON_PID" "$LOGS/daemon.out" "$KMA" "$PY" -m kma.daemon
+  sleep 1
+  if alive "$DAEMON_PID"; then echo "scheduler started (pid $(cat "$DAEMON_PID"))"; else echo "scheduler failed; see $LOGS/daemon.out"; tail -5 "$LOGS/daemon.out"; fi
+}
+
+mailer_dir() { cfg MAILING_SERVICE_DIR "$HOME/mailing-service"; }
+
+start_mailer() {
+  local dir; dir="$(mailer_dir)"
+  if alive "$MAILER_PID"; then echo "mailer already running (pid $(cat "$MAILER_PID"))"; return; fi
+  if [ ! -d "$dir" ]; then echo "mailer: $dir not found (set MAILING_SERVICE_DIR); mails will use SMTP fallback"; return; fi
+  if [ ! -x "$dir/mailing-service" ] || [ -n "$(find "$dir" -name '*.go' -newer "$dir/mailing-service" 2>/dev/null)" ]; then
+    echo "building mailer..."
+    (cd "$dir" && go build -o mailing-service .) || { echo "mailer build failed"; return 1; }
+  fi
+  launch "$MAILER_PID" "$LOGS/mailer.log" "$dir" ./mailing-service
+  sleep 1
+  if alive "$MAILER_PID"; then echo "mailer started (pid $(cat "$MAILER_PID")) at $(cfg MAILING_SERVICE_URL http://localhost:9000)"
+  else echo "mailer failed to start; see $LOGS/mailer.log"; tail -5 "$LOGS/mailer.log"; fi
+}
+
+stop_pid() { # file name
+  if ! alive "$1"; then rm -f "$1"; echo "$2 not running"; return; fi
+  local pid; pid="$(cat "$1")"
+  kill -TERM "$pid" 2>/dev/null
+  for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  kill -0 "$pid" 2>/dev/null && { kill -KILL "$pid" 2>/dev/null; echo "$2 killed (pid $pid)"; } || echo "$2 stopped (pid $pid)"
+  rm -f "$1"
+}
+
+check_mail_service() {
+  local url h; url="$(cfg MAILING_SERVICE_URL http://localhost:9000)"
+  if h="$(curl -s --max-time 3 "$url/health")" && [ -n "$h" ]; then echo "mailer     : reachable at $url  $h"
+  else echo "mailer     : NOT reachable at $url (mails will use the SMTP fallback)"; fi
+}
+
+check_keys() {
+  local n; n=$(grep -cvE '^\s*(#|$)' "$KMA/keys.txt" 2>/dev/null || echo 0)
+  [ "$n" -gt 0 ] && echo "groq keys: $n" || echo "WARNING: keys.txt has no Groq API keys yet"
+}
+
+usage() {
+cat <<EOF
+Usage: ./kmactl <command> [args]
+
+  start                 start mailer + web server + weekly scheduler in the background
+  stop                  stop all three
+  restart               stop then start
+  mailer start|stop|restart   control only the mailer (~/mailing-service)
+  status                processes, schedule, queue, ratings, per-key token usage
+  generate "<topic>" [--note "..."] [--no-mail] [--week YYYY-Www] [--force] [--bg]
+                        generate a post for a topic right now (extra post: YYYY-Www-2, -3 ...
+                        if this week's post already exists)
+  run-now [--no-mail] [--force]
+                        run this week's scheduled job now (next recommendation, or random topic)
+  recommend "<topic>" [--note "..."]
+                        queue a topic for an upcoming Sunday
+  pool [--refill]       show the random-topic pool (and top it up via the LLM)
+  selftest              check every Groq key and model availability
+  logs [web|daemon|mailer|pipeline]   follow logs
+  install-boot          start automatically after reboot (adds an @reboot crontab line)
+  remove-boot           remove the @reboot crontab line
+EOF
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  start)   check_keys; start_mailer; start_web; start_daemon ;;
+  stop)    stop_pid "$DAEMON_PID" "scheduler"; stop_pid "$WEB_PID" "web server"; stop_pid "$MAILER_PID" "mailer" ;;
+  mailer)
+    case "${1:-}" in
+      start) start_mailer ;;
+      stop) stop_pid "$MAILER_PID" "mailer" ;;
+      restart) stop_pid "$MAILER_PID" "mailer"; start_mailer ;;
+      *) echo "usage: ./kmactl mailer start|stop|restart" ;;
+    esac ;;
+  restart) "$0" stop; "$0" start ;;
+  status)
+    alive "$WEB_PID" && echo "web server : running (pid $(cat "$WEB_PID"))" || echo "web server : stopped"
+    alive "$DAEMON_PID" && echo "scheduler  : running (pid $(cat "$DAEMON_PID"))" || echo "scheduler  : stopped"
+    alive "$MAILER_PID" && echo "mailer     : running (pid $(cat "$MAILER_PID"))" || echo "mailer     : stopped"
+    check_mail_service
+    "$PY" -m kma.cli status ;;
+  generate)
+    if [[ " $* " == *" --bg "* ]]; then
+      args=(); for a in "$@"; do [ "$a" != "--bg" ] && args+=("$a"); done
+      log="$LOGS/manual-$(date +%Y%m%d-%H%M%S).log"
+      setsid nohup "$PY" -m kma.cli generate "${args[@]}" >"$log" 2>&1 < /dev/null &
+      echo "generating in background (pid $!); follow with: tail -f $log"
+    else
+      "$PY" -m kma.cli generate "$@"
+    fi ;;
+  run-now)   "$PY" -m kma.cli run-now "$@" ;;
+  recommend) "$PY" -m kma.cli recommend "$@" ;;
+  pool)      "$PY" -m kma.cli pool "$@" ;;
+  selftest)  "$PY" -m kma.cli selftest ;;
+  logs)
+    case "${1:-daemon}" in
+      web) tail -n 50 -f "$LOGS/web.log" ;;
+      mailer) tail -n 50 -f "$LOGS/mailer.log" ;;
+      pipeline) tail -n 80 -f "$(ls -t "$LOGS"/pipeline-*.log "$LOGS"/manual-*.log 2>/dev/null | head -1)" ;;
+      *) tail -n 50 -f "$LOGS/daemon.log" ;;
+    esac ;;
+  install-boot)
+    line="@reboot sleep 30 && $KMA/kmactl start >> $LOGS/boot.log 2>&1"
+    (crontab -l 2>/dev/null | grep -vF "$KMA/kmactl start"; echo "$line") | crontab - && echo "installed: $line" ;;
+  remove-boot)
+    crontab -l 2>/dev/null | grep -vF "$KMA/kmactl start" | crontab - && echo "removed @reboot entry" ;;
+  help|-h|--help) usage ;;
+  *) echo "unknown command: $cmd"; usage; exit 1 ;;
+esac

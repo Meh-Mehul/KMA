@@ -1,0 +1,155 @@
+KMA - WEEKLY TECHNICAL BLOG RECOMMENDER
+=======================================
+
+Every Sunday (PUBLISH_DAY / PUBLISH_HOUR in .env) the system:
+  1. picks a topic: the oldest pending reader recommendation, otherwise a random
+     topic from the pool, weighted towards categories that readers rated highly
+     and never repeating an earlier topic
+  2. searches the web (DuckDuckGo) for public technical blogs on that topic, skips
+     SEO/content farms and sources used in earlier posts, and extracts each page's
+     text and images
+  3. has the light LLM score every source 0-10 for technical depth and condense it
+     into notes; keeps the best 3-5 (score >= SOURCE_MIN_SCORE)
+  4. has the heavy LLM write a ~2000-word markdown article with images, which an
+     LLM judge then scores; if the score is below JUDGE_MIN_SCORE it is rewritten
+     once using the judge's critique
+  5. saves the article to articles/<YEAR>-W<WEEK>/ (for example articles/2026-W49/)
+  6. emails MAIL_TO a link to PUBLIC_BASE_URL/articles/<YEAR>-W<WEEK> (through
+     the local mailing-service process, with direct SMTP as the fallback)
+Every article page ends with a form where readers rate the post (1-5) and suggest
+next week's topic.
+
+-----------------------------------------------------------------------------
+FIRST-TIME SETUP
+-----------------------------------------------------------------------------
+  cd ~/KMA
+  ./setup.sh                 # Python deps + builds web-server/kma-server
+  nano keys.txt              # Groq API keys, ONE PER LINE (one per account)
+  nano .env                  # MAIL_TO, SMTP_*, PUBLIC_BASE_URL, TZ, PUBLISH_HOUR ...
+  ./kmactl selftest          # checks every key + which models Groq serves
+  nano ~/mailing-service/.env   # MAIL + APP_PASS (Gmail App Password) of the sending account
+  # (kmactl builds and starts the mailer itself; no Docker/Redis needed)
+  # open the port to the internet if a firewall is active, e.g.
+  sudo ufw allow 8090/tcp
+
+-----------------------------------------------------------------------------
+DAILY COMMANDS (run from ~/KMA, or use the full path ~/KMA/kmactl)
+-----------------------------------------------------------------------------
+  ./kmactl start            start the mailer + web server + weekly scheduler (background daemons)
+  ./kmactl stop             stop all three
+  ./kmactl restart          restart all (do this after editing .env)
+  ./kmactl mailer start|stop|restart   control only the mailer
+  ./kmactl status           processes, schedule, pending recommendations,
+                            ratings, per-key Groq token usage today
+
+  ./kmactl generate "eBPF verifier internals"
+                            generate a post on that topic NOW (runs in the foreground
+                            and takes ~5-20 min, mostly waiting on rate limits). If
+                            this week's post already exists it is saved as an extra
+                            post: 2026-W49-2, -3, ...
+  ./kmactl generate "Raft log compaction" --note "focus on snapshots, with Go code"
+  ./kmactl generate "CUDA warp scheduling" --bg       run in the background
+  ./kmactl generate "LSM trees" --no-mail             do not send the email
+  ./kmactl generate "LSM trees" --week 2026-W50 --force   write/overwrite that exact folder
+
+  ./kmactl run-now          run this week's scheduled job now (next recommendation,
+                            or a random topic) into this week's folder
+  ./kmactl recommend "Lock-free queues" --note "memory ordering"
+                            queue a topic for an upcoming Sunday (same as the web form)
+  ./kmactl pool [--refill]  show the random-topic pool (refill asks the LLM for more)
+  ./kmactl selftest         check keys + models
+  ./kmactl logs             follow the scheduler log   (logs web | logs mailer | logs pipeline)
+  ./kmactl install-boot     auto-start after reboot (adds an @reboot crontab line)
+  ./kmactl remove-boot      undo install-boot
+
+-----------------------------------------------------------------------------
+SCHEDULE AND RELIABILITY
+-----------------------------------------------------------------------------
+  * The daemon checks every 5 minutes. When PUBLISH_DAY/PUBLISH_HOUR (in TZ) has
+    passed and this week's folder is missing, it generates the post.
+  * Catch-up: if the machine was off on Sunday, last week's post is generated as
+    soon as the daemon is running again. Weeks before the daemon was first started
+    are never back-filled.
+  * Failed runs are retried after 30, 60, then 120 minutes (RETRY_BACKOFF_MINUTES).
+    If the final retry also fails, an alert mail with the log tail goes to ALERT_TO
+    (default MAIL_TO).
+  * Only one generation runs at a time (state/pipeline.lock).
+  * NOTE: if you start the daemon on a Sunday after PUBLISH_HOUR, it generates this
+    week's post right away.
+
+-----------------------------------------------------------------------------
+GROQ FREE TIER: KEYS, RATE LIMITS, USAGE PLAN
+-----------------------------------------------------------------------------
+  * keys.txt: one key per line; lines starting with # are ignored. More keys from
+    different accounts = more throughput and more daily budget.
+  * Per key and per model, the client tracks requests and tokens for the current
+    minute and for the day (UTC). Every request reserves prompt + max_tokens
+    (Groq counts both against TPM), and the key with the most room is chosen.
+  * HTTP 429: the key is cooled for exactly the retry-after time Groq returns and
+    the call moves to the next key immediately. If all keys are cooling, it sleeps
+    until the first one is free. A daily-limit 429 parks that key until the reset.
+    5xx errors and timeouts: exponential backoff. 401/403: the key is disabled for
+    the run.
+  * Models Groq no longer serves are skipped automatically (checked at start).
+    Current defaults (Dec 2026; all three: 8000 TPM, 1000 requests/day):
+      heavy (writing + judging) : openai/gpt-oss-120b -> qwen/qwen3.8-27b -> openai/gpt-oss-20b
+      light (scoring/notes/tags): openai/gpt-oss-20b + qwen/qwen3.8-27b, used in
+                                  parallel to double the per-minute throughput
+  * Typical cost per post: about 60-110k tokens, from roughly 10-18 scoring calls
+    of ~5k each, 1-3 writing calls of ~7.5k, a ~5k judge pass, and a ~3k tag
+    call. That fits one key's daily budget; extra keys mostly make a run faster.
+  * Daily usage per key:  ./kmactl status   (ledger: state/usage.json)
+  * If Groq changes limits, override them in .env, e.g.
+      LIMIT_TPM__openai_gpt_oss_120b=8000
+
+-----------------------------------------------------------------------------
+WEB SERVER
+-----------------------------------------------------------------------------
+  http://<host>:8090/                     archive of all weeks, with ratings and categories
+  http://<host>:8090/articles/2026-W49    the article, with the rating/recommendation form
+  http://<host>:8090/feed.xml             RSS
+  POST /recommend                         form target (HMAC token per article + per-IP rate limit)
+  POST /generate, /queue                  admin only:  -H "Authorization: Bearer $ADMIN_TOKEN"
+  e.g. curl -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" -d topic="io_uring" http://localhost:8090/generate
+
+-----------------------------------------------------------------------------
+FILES
+-----------------------------------------------------------------------------
+  .env                      all settings (mail, schedule, models, URLs). Backup: .env.bak
+  keys.txt                  Groq API keys, one per line
+  kmactl                    control script
+  kma/                      Python pipeline (llm.py key pool, search, extract, curate,
+                            synthesize, topics, mailer, pipeline, daemon, cli)
+  web-server/               Go server (main.go + ext.go) -> kma-server binary
+  ~/mailing-service/        Go mailer (MAILING_SERVICE_DIR): POST /send, GET /health,
+                            file-backed queue in spool/, own .env (MAIL, APP_PASS),
+                            listens on 127.0.0.1:9000 only
+  articles/<YYYY>-W<WW>/    article.md, meta.json, sources.json, images/
+  state/recommendations.jsonl   reader suggestions (append-only)
+  state/recs_consumed.json      ids of suggestions already used
+  state/ratings.jsonl           1-5 ratings per article
+  state/history.json            published topics, categories, sources (dedup)
+  state/topic_pool.json         random-topic pool (seeded from reading-queue.txt)
+  state/usage.json              Groq token ledger per key/model
+  state/last_run.json           last scheduled run + retry counter
+  logs/daemon.log, logs/web.log, logs/mailer.log, logs/pipeline-<week>.log
+  state/web.pid, state/daemon.pid, state/mailer.pid
+  (cron-job/, article-synthesizer/, resource-aggregator/ and systemd/ are the old
+   pipeline and are no longer used)
+
+-----------------------------------------------------------------------------
+TROUBLESHOOTING
+-----------------------------------------------------------------------------
+  * "No Groq API keys found"   -> add keys to keys.txt
+  * "none of the configured models are available" -> ./kmactl selftest lists what
+    Groq serves; set GROQ_MODEL_HEAVY / GROQ_MODEL_LIGHT in .env
+  * The weekly mail does not arrive -> ./kmactl status shows the mailer's queue
+    (pending / failed). Delivery errors are in  ./kmactl logs mailer . Mails that
+    keep failing are retried with backoff for ~2 hours, then parked in
+    ~/mailing-service/spool/failed/ (JSON, with last_error). If the mailer is down
+    entirely, KMA sends directly over SMTP (SMTP_USER/SMTP_PASS in KMA/.env).
+  * The email link does not open -> PUBLIC_BASE_URL must be reachable from your
+    phone/PC (firewall / port 8090)
+  * Generation failed -> ./kmactl logs pipeline ; then ./kmactl run-now
+  * To skip a week's topic: remove its line from state/recommendations.jsonl, or
+    add its id to state/recs_consumed.json
