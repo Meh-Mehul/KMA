@@ -1,0 +1,7 @@
+.env*
+articles/
+cron-job/
+keys.txt
+logs/
+state/
+
