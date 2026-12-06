@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
@@ -36,6 +37,17 @@ type ArticleMetadata struct {
 	GeneratedAt     string   `json:"generated_at"`
 	Excerpt         string   `json:"excerpt,omitempty"`
 	Slug            string   `json:"slug,omitempty"`
+	WeekLabel       string   `json:"week_label,omitempty"`
+	Topic           string   `json:"topic,omitempty"`
+	Categories      []string `json:"categories,omitempty"`
+	Sources         []struct {
+		URL    string  `json:"url"`
+		Title  string  `json:"title"`
+		Domain string  `json:"domain"`
+		Score  float64 `json:"score"`
+	} `json:"sources,omitempty"`
+	AvgRating   float64 `json:"avg_rating,omitempty"`
+	RatingCount int     `json:"rating_count,omitempty"`
 }
 
 // Server holds the configuration and markdown renderer
@@ -80,9 +92,10 @@ func (s *Server) listArticles() ([]ArticleMetadata, error) {
 	}
 
 	var articles []ArticleMetadata
+	ratings := s.ratings()
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || !isValidSlug(entry.Name()) {
 			continue
 		}
 
@@ -148,8 +161,12 @@ func (s *Server) listArticles() ([]ArticleMetadata, error) {
 		if meta.Date == "" {
 			meta.Date = folderName
 		}
-		if meta.Slug == "" {
-			meta.Slug = folderName
+		meta.Slug = folderName
+		if meta.WeekLabel == "" {
+			meta.WeekLabel = folderName
+		}
+		if rt, ok := ratings[folderName]; ok {
+			meta.AvgRating, meta.RatingCount = rt[0], int(rt[1])
 		}
 
 		articles = append(articles, meta)
@@ -157,7 +174,7 @@ func (s *Server) listArticles() ([]ArticleMetadata, error) {
 
 	// Sort articles descending by date/slug (newest first)
 	sort.Slice(articles, func(i, j int) bool {
-		return articles[i].Date > articles[j].Date
+		return articles[i].Slug > articles[j].Slug
 	})
 
 	return articles, nil
@@ -234,12 +251,22 @@ func (s *Server) handleArticle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !isValidSlug(dateSlug) {
+		http.NotFound(w, r)
+		return
+	}
 	articleDir := filepath.Join(s.articlesDir, dateSlug)
 
 	// If request is for an asset (image, file) in this article's directory
 	if assetName != "" {
-		assetPath := filepath.Join(articleDir, assetName)
-		if _, err := os.Stat(assetPath); err == nil {
+		assetPath := filepath.Join(articleDir, filepath.Clean("/"+assetName))
+		if !strings.HasPrefix(assetPath, articleDir+string(os.PathSeparator)) {
+			http.NotFound(w, r)
+			return
+		}
+		if st, err := os.Stat(assetPath); err == nil && !st.IsDir() {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			http.ServeFile(w, r, assetPath)
 			return
 		}
@@ -288,9 +315,20 @@ func (s *Server) handleArticle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if meta.WeekLabel == "" {
+		meta.WeekLabel = dateSlug
+	}
+	rt := s.ratings()[dateSlug]
+
 	tmpl := template.Must(template.New("article").Parse(articleHTMLTemplate))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = tmpl.Execute(w, map[string]interface{}{
+		"Token":       formToken(dateSlug),
+		"WeekLabel":   meta.WeekLabel,
+		"Categories":  meta.Categories,
+		"Sources":     meta.Sources,
+		"AvgRating":   fmt.Sprintf("%.1f", rt[0]),
+		"RatingCount": int(rt[1]),
 		"Title":       meta.Title,
 		"Date":        meta.Date,
 		"ReadTime":    meta.ReadTimeMinutes,
@@ -387,6 +425,10 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !checkAdmin(r) {
+		http.Error(w, "admin token required", http.StatusUnauthorized)
+		return
+	}
 	// Only allow one generation at a time
 	if !atomic.CompareAndSwapInt32(&s.generating, 0, 1) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -424,21 +466,10 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer atomic.StoreInt32(&s.generating, 0)
 
-		runnerScript := filepath.Join(s.baseDir, "cron-job", "weekly_runner.py")
-
-		args := []string{runnerScript}
-		if url != "" {
-			args = append(args, "--url", url)
-			if note != "" {
-				args = append(args, "--note", note)
-			}
-		} else {
-			args = append(args, "--topic", topic)
-			if note != "" {
-				args = append(args, "--note", note)
-			}
+		args := []string{"-m", "kma.cli", "generate", topic + url}
+		if note != "" {
+			args = append(args, "--note", note)
 		}
-		args = append(args, "--out", s.articlesDir)
 
 		cmd := exec.Command(s.pythonBin, args...)
 		cmd.Dir = s.baseDir
@@ -457,51 +488,23 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
+	if !checkAdmin(r) {
+		http.Error(w, "admin token required", http.StatusUnauthorized)
+		return
+	}
 	_ = r.ParseForm()
-	topic := strings.TrimSpace(r.FormValue("topic"))
-	url := strings.TrimSpace(r.FormValue("url"))
-
-	if topic == "" && url == "" {
-		http.Error(w, "topic or url is required", http.StatusBadRequest)
+	topic := strings.TrimSpace(r.FormValue("topic") + " " + r.FormValue("url"))
+	if topic == "" || len(topic) > 300 {
+		http.Error(w, "topic is required", http.StatusBadRequest)
 		return
 	}
-
-	var queueFile string
-	var line string
-
-	if url != "" {
-		// URL provided: use queue-order.txt
-		queueFile = filepath.Join(s.baseDir, "queue-order.txt")
-		if topic != "" {
-			line = fmt.Sprintf("Link: %s\t%s", url, topic)
-		} else {
-			line = fmt.Sprintf("Link: %s", url)
-		}
-	} else {
-		// Plain topic: use reading-queue.txt
-		queueFile = filepath.Join(s.baseDir, "reading-queue.txt")
-		line = topic
-	}
-
-	f, err := os.OpenFile(queueFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to open queue file: %v", err), http.StatusInternalServerError)
+	id := fmt.Sprintf("adm%x", time.Now().UnixNano())
+	if err := s.appendState("recommendations.jsonl", map[string]interface{}{"id": id, "ts": time.Now().Unix(), "topic": topic, "note": r.FormValue("note"), "via": "admin"}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	defer f.Close()
-
-	if _, err := fmt.Fprintf(f, "\n%s\n", line); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to write to queue: %v", err), http.StatusInternalServerError)
-		return
-	}
-
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":  "added",
-		"message": fmt.Sprintf("Added to queue: %s", line),
-		"file":    filepath.Base(queueFile),
-	})
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "added", "message": "Queued: " + topic})
 }
 
 // HTML Templates with modern styling, dark/light theme, progress bar, responsive layout
@@ -745,9 +748,11 @@ const indexHTMLTemplate = `<!DOCTYPE html>
             {{range .Articles}}
             <a href="/articles/{{.Slug}}" class="article-card" data-title="{{.Title}}" data-date="{{.Date}}">
                 <div class="card-meta">
-                    <span class="badge">{{.Date}}</span>
+                    <span class="badge">{{.WeekLabel}}</span>
                     <span>⏱️ {{if .ReadTimeMinutes}}{{.ReadTimeMinutes}}{{else}}10{{end}} min read</span>
                     {{if .WordCount}}<span>• {{.WordCount}} words</span>{{end}}
+                    {{if .RatingCount}}<span>• {{printf "%.1f" .AvgRating}}★ ({{.RatingCount}})</span>{{end}}
+                    {{range .Categories}}<span class="badge">{{.}}</span>{{end}}
                 </div>
                 <h2 class="card-title">{{.Title}}</h2>
                 {{if .Excerpt}}<p class="card-excerpt">{{.Excerpt}}</p>{{end}}
@@ -755,23 +760,14 @@ const indexHTMLTemplate = `<!DOCTYPE html>
             {{else}}
             <div class="empty-state">
                 <h3>No articles published yet</h3>
-                <p>Use the form below or run the cron job to publish your first 10-minute read.</p>
+                <p>The first post appears on Sunday, or run <code>./kmactl run-now</code>.</p>
             </div>
             {{end}}
         </div>
 
         <div class="generate-section">
-            <h2 class="gen-title">✨ Generate New Article</h2>
-            <p class="gen-subtitle">Enter a topic or paste a URL to synthesize a new 10-minute deep dive.</p>
-            <div class="gen-form">
-                <input type="text" id="genTopic" class="gen-input" placeholder="e.g. eBPF, Wavelet Trees, or paste a URL...">
-                <textarea id="genNote" class="gen-textarea" placeholder="Optional: teaching style or focus area (e.g. 'focus on implementation details, include code examples')..." rows="2"></textarea>
-                <div class="gen-buttons">
-                    <button class="gen-btn gen-btn-primary" onclick="triggerGenerate()">⚡ Generate Article</button>
-                    <button class="gen-btn gen-btn-secondary" onclick="addToQueue()">📋 Add to Queue</button>
-                </div>
-            </div>
-            <div id="genToast" class="gen-toast" style="display:none;"></div>
+            <h2 class="gen-title">📬 One deep dive every Sunday</h2>
+            <p class="gen-subtitle">Suggest next week's topic and rate posts using the form at the end of any article. Subscribe via <a href="/feed.xml">RSS</a>.</p>
         </div>
     </div>
 
@@ -1214,6 +1210,10 @@ const articleHTMLTemplate = `<!DOCTYPE html>
             font-size: 14px;
             font-weight: 500;
         }
+        .stars { display: flex; gap: 8px; flex-wrap: wrap; }
+        .stars label { padding: 6px 12px; border: 1px solid var(--border-color); border-radius: 8px; cursor: pointer; font-size: 14px; }
+        .stars input { margin-right: 4px; }
+        .sources-list { font-size: 14px; color: var(--text-muted); }
         .gen-toast.success { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
         .gen-toast.error { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
         .gen-toast.info { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; }
@@ -1232,7 +1232,7 @@ const articleHTMLTemplate = `<!DOCTYPE html>
             <div class="article-header">
                 <h1>{{.Title}}</h1>
                 <div class="meta-strip">
-                    <span class="meta-badge">📅 {{.Date}}</span>
+                    <span class="meta-badge">📅 {{.WeekLabel}}</span>
                     <span>⏱️ {{if .ReadTime}}{{.ReadTime}}{{else}}10{{end}} min read</span>
                     {{if .WordCount}}<span>• {{.WordCount}} words</span>{{end}}
                     {{if .Model}}<span>• Synthesized via {{.Model}}</span>{{end}}
@@ -1248,18 +1248,26 @@ const articleHTMLTemplate = `<!DOCTYPE html>
                 {{.Body}}
             </article>
 
-            <!-- Mini Form at the end of the blog -->
+            <!-- Recommendation + rating form -->
             <div class="generate-section">
-                <h3 class="gen-title">🎯 What should KMA explore next?</h3>
-                <p class="gen-subtitle">Enter a technical topic or link below to generate your next deep dive or add it to the reading queue.</p>
-                <div class="gen-form">
-                    <input type="text" id="genTopic" class="gen-input" placeholder="e.g. eBPF, XDP, Treaps, GPU Programming, or paste a URL...">
-                    <textarea id="genNote" class="gen-textarea" placeholder="Optional: instructions, teaching focus, or areas to emphasize..." rows="2"></textarea>
-                    <div class="gen-buttons">
-                        <button class="gen-btn gen-btn-primary" onclick="triggerGenerate()">⚡ Generate Next Deep Dive</button>
-                        <button class="gen-btn gen-btn-secondary" onclick="addToQueue()">📋 Add to Reading Queue</button>
+                <h3 class="gen-title">🎯 Rate this post &amp; pick next week's topic</h3>
+                <p class="gen-subtitle">{{if .RatingCount}}Readers rated this {{.AvgRating}}★ ({{.RatingCount}}). {{end}}Leave the topic empty and next Sunday's post will be a random topic, chosen to lean towards what readers rated highly.</p>
+                <form class="gen-form" id="recForm" method="POST" action="/recommend">
+                    <input type="hidden" name="slug" value="{{.DateSlug}}">
+                    <input type="hidden" name="token" value="{{.Token}}">
+                    <div class="stars" role="radiogroup" aria-label="Rating">
+                        <label><input type="radio" name="rating" value="1">1★</label>
+                        <label><input type="radio" name="rating" value="2">2★</label>
+                        <label><input type="radio" name="rating" value="3">3★</label>
+                        <label><input type="radio" name="rating" value="4">4★</label>
+                        <label><input type="radio" name="rating" value="5">5★</label>
                     </div>
-                </div>
+                    <input type="text" name="topic" maxlength="200" class="gen-input" placeholder="Next topic (optional): e.g. io_uring internals, Raft log compaction, B-epsilon trees">
+                    <textarea name="note" maxlength="500" class="gen-textarea" placeholder="Optional: what to focus on (code, math, benchmarks, beginner-friendly...)" rows="2"></textarea>
+                    <div class="gen-buttons">
+                        <button type="submit" class="gen-btn gen-btn-primary">Submit</button>
+                    </div>
+                </form>
                 <div id="genToast" class="gen-toast" style="display:none;"></div>
             </div>
         </main>
@@ -1300,63 +1308,23 @@ const articleHTMLTemplate = `<!DOCTYPE html>
             if (saved) document.documentElement.setAttribute('data-theme', saved);
         })();
 
-        // Mini form actions
-        async function triggerGenerate() {
-            const topic = document.getElementById('genTopic').value.trim();
-            const note = document.getElementById('genNote').value.trim();
-            if (!topic) { showToast('Please enter a topic or URL.', 'error'); return; }
-
+        // Recommendation form (progressive enhancement; works without JS too)
+        document.getElementById('recForm').addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            const form = ev.target;
+            const body = new URLSearchParams(new FormData(form));
+            if (!body.get('rating') && !body.get('topic').trim()) { showToast('Pick a rating or suggest a topic.', 'error'); return; }
             try {
-                const statusRes = await fetch('/api/generate-status');
-                const status = await statusRes.json();
-                if (status.busy) {
-                    showToast('⏳ Generation already in progress. Please wait...', 'info');
-                    return;
-                }
-            } catch(e) {}
-
-            const body = new FormData();
-            if (topic.startsWith('http://') || topic.startsWith('https://')) {
-                body.append('url', topic);
-            } else {
-                body.append('topic', topic);
-            }
-            if (note) body.append('note', note);
-
-            try {
-                const res = await fetch('/generate', { method: 'POST', body });
-                const data = await res.json();
-                if (res.status === 202) {
-                    showToast('⚡ ' + data.message, 'success');
-                } else if (res.status === 409) {
-                    showToast('⏳ ' + data.message, 'info');
+                const res = await fetch('/recommend', { method: 'POST', body, headers: { 'Accept': 'application/json' } });
+                if (res.ok) {
+                    const data = await res.json();
+                    showToast('✅ Thanks! Saved ' + data.saved.join(' and ') + '.', 'success');
+                    form.reset();
                 } else {
-                    showToast('Error: ' + (data.message || 'Unknown error'), 'error');
+                    showToast('Error: ' + (await res.text()), 'error');
                 }
-            } catch(e) {
-                showToast('Network error: ' + e.message, 'error');
-            }
-        }
-
-        async function addToQueue() {
-            const topic = document.getElementById('genTopic').value.trim();
-            if (!topic) { showToast('Please enter a topic or URL.', 'error'); return; }
-
-            const body = new FormData();
-            if (topic.startsWith('http://') || topic.startsWith('https://')) {
-                body.append('url', topic);
-            } else {
-                body.append('topic', topic);
-            }
-
-            try {
-                const res = await fetch('/queue', { method: 'POST', body });
-                const data = await res.json();
-                showToast('📋 ' + data.message, 'success');
-            } catch(e) {
-                showToast('Network error: ' + e.message, 'error');
-            }
-        }
+            } catch (e) { showToast('Network error: ' + e.message, 'error'); }
+        });
 
         function showToast(message, type) {
             const toast = document.getElementById('genToast');
@@ -1374,6 +1342,16 @@ func main() {
 	host := flag.String("host", "0.0.0.0", "Host interface to bind to")
 	articlesPath := flag.String("dir", "", "Path to articles root directory (default: KMA_BASE_DIR/articles)")
 	flag.Parse()
+
+	// Load ../.env (next to the KMA root) without overriding the real environment.
+	if execPath, err := os.Executable(); err == nil {
+		loadDotEnv(filepath.Join(filepath.Dir(filepath.Dir(execPath)), ".env"))
+	}
+	loadDotEnv(".env")
+	loadDotEnv("../.env")
+	if h := os.Getenv("KMA_HOST"); h != "" {
+		*host = h
+	}
 
 	// KMA_BASE_DIR: root of the KMA repo containing articles/, cron-job/, etc.
 	baseDir := os.Getenv("KMA_BASE_DIR")
@@ -1430,6 +1408,9 @@ func main() {
 	mux.HandleFunc("/generate", server.handleGenerate)
 	mux.HandleFunc("/queue", server.handleQueue)
 	mux.HandleFunc("/health", server.handleHealth)
+	mux.HandleFunc("/recommend", server.handleRecommend)
+	mux.HandleFunc("/feed.xml", server.handleFeed)
+	_ = formSecret()
 
 	addr := fmt.Sprintf("%s:%d", *host, *port)
 	fmt.Printf("[SERVER] KMA Markdown Web Server running\n")
